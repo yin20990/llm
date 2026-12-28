@@ -7,11 +7,12 @@
 | 路径 | 用途 | 编写顺序 |
 | --- | --- | --- |
 | `data.py` | 接入 tokenizer、训练样本切片和 batch 组装 | 第 1 步 |
+| `tokenizer/tokenizer.json` | MiniMind 词表和分词规则 | 第 1 步 |
 | `datasets/` | 放下载的语料或自己准备的文本 | 完成张量练习后使用 |
-| `train.py` | 训练循环、验证损失和保存权重 | 第 2 步，先训练 bigram |
-| `generate.py` | 用模型逐 token 生成文本 | 第 2 步，先练习采样 |
-| `model/attention.py` | 因果多头注意力 | 第 3 步 |
-| `model/transformer.py` | RMSNorm、RoPE、SwiGLU、Transformer Block 和语言模型 | 第 4 步 |
+| `model/attention.py` | 因果 GQA、Q/K RMSNorm 和 RoPE | 第 2 步 |
+| `model/transformer.py` | RMSNorm、SwiGLU、Transformer Block 和语言模型 | 第 3 步 |
+| `train.py` | Dense 模型的训练、验证和保存权重 | 第 4 步 |
+| `generate.py` | 用 Dense 模型逐 token 生成文本 | 第 4 步 |
 | `model/moe.py` | Top-K 路由、专家分发、输出汇总和负载均衡损失 | 第 5 步 |
 | `checkpoints/` | 保存训练生成的权重 | 开始保存权重时使用 |
 
@@ -26,13 +27,28 @@ conda activate llm
 python data.py
 ```
 
-1. 打开 `data.py`，填完 `make_batch`。先用文件里的固定张量核对输入和标签。标签比输入向右移一个 token。
-2. 再运行 `python data.py`。三个断言通过时，会打印 `第 1 步通过`。
-3. 接入现成的小词表 tokenizer，将一小份语料编码成 token ID，再交给 `make_batch`。训练和生成使用同一份 tokenizer，模型词表大小按它的配置设置。
+1. 先看 `make_batch` 的两行切片。输入从 `start` 开始，标签从 `start + 1` 开始，长度都是 `seq_len`。每个起点因此需要 `seq_len + 1` 个可用 token。
+2. 再看 `load_token_ids`。它逐行读取 JSONL 的 `text` 字段，用项目里的 MiniMind tokenizer 编码，并在每篇故事末尾追加结束标记。训练集和验证集各生成一条独立的 token ID 序列。
+3. 运行 `python data.py`。程序先用固定张量核对两次切片，再从训练语料取两段长度为 64 的序列，打印 `x`、`y` 的形状和第一条的前 8 个 ID。检查通过时会打印 `第 1 步通过`。
 
-`make_batch` 目前是填空练习，补完前会抛出 `NotImplementedError`。
+这些 `y` 已经是下一个 token 的标签。第 4 步训练时，直接把各位置的 logits 与对应的 `y` 交给交叉熵。
 
-手写字符级 tokenizer 可以留作选做。使用较大的现成词表时，第 2 步的 bigram 可以用小维度的 Embedding 接线性输出层，避免分配词表大小平方的参数。
+## 小型 Dense 模型配置
+
+第一版直接实现 MiniMind 风格的 decoder-only Transformer。保留因果 GQA、Q/K RMSNorm、RoPE、Pre-Norm 残差块、SwiGLU 和末尾 RMSNorm，输入嵌入与输出投影共用权重。
+
+| 配置 | 值 |
+| --- | --- |
+| 词表大小 | 6,400，沿用项目里的 MiniMind tokenizer |
+| Transformer Block 数 | 4 |
+| 隐藏维度 | 128 |
+| Query 头数 | 4 |
+| Key/Value 头数 | 2 |
+| 每头维度 | 32 |
+| SwiGLU 中间维度 | 256 |
+| 训练上下文长度 | 64 token |
+
+沿用无 bias 的线性投影和上述权重共享方式，这组配置约 **141 万个可训练参数**。
 
 ## 六步源码索引
 
@@ -45,22 +61,23 @@ python data.py
 
 **标签只移位一次。** MiniMind 把这一步放在[模型计算 loss 的位置](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L250)。本项目在 `make_batch` 里已经移好 `y`，训练时把每个位置的 logits 与对应的 `y` 直接交给交叉熵。
 
-### 2. 写最小模型、训练和生成
+### 2. 手写因果注意力
 
-- [Karpathy `BigramLanguageModel`](https://github.com/karpathy/ng-video-lecture/blob/52201428ed7b46804849dea0b3ccf0de9df1a5c3/bigram.py#L61) 展示如何计算 logits 和交叉熵。
-- [Karpathy 训练循环](https://github.com/karpathy/ng-video-lecture/blob/52201428ed7b46804849dea0b3ccf0de9df1a5c3/bigram.py#L104) 展示如何清空梯度、反向传播和更新参数。
-- [Karpathy `generate`](https://github.com/karpathy/ng-video-lecture/blob/52201428ed7b46804849dea0b3ccf0de9df1a5c3/bigram.py#L83) 展示如何从最后一个位置采样，再把新 token 拼回输入。
+- [MiniMind `Attention.forward`](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L111) 展示 Q、K、V 的投影、拆头、Q/K RMSNorm、RoPE 和 GQA。
+- [手算 attention 的分支](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L127) 展示缩放分数、因果掩码、softmax 和对 V 的加权。输入 `[B, T, 128]` 时，Q 拆成 4 个头，K 和 V 各拆成 2 个头，输出回到 `[B, T, 128]`。
+- 验收时在评估模式下修改最后一个 token，检查前面位置的输出保持一致。
 
-### 3. 手写因果注意力
-
-- [MiniMind `Attention.forward`](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L111) 展示 Q、K、V 的投影和拆头。
-- [手算 attention 的分支](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L127) 展示如何计算缩放分数、加因果掩码、做 softmax，再乘 V。可以用修改最后一个 token 的方式检查前面位置的输出。
-
-### 4. 拼出 Dense Transformer
+### 3. 拼出 Dense Transformer
 
 - [MiniMind RMSNorm 和 RoPE](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L50) 展示归一化与位置旋转。
 - [MiniMind `FeedForward`](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L136) 展示 SwiGLU 前馈层的三次投影。
-- [MiniMind `MiniMindBlock`](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L183) 展示两个残差分支的执行顺序。接着看 [`MiniMindModel`](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L201) 如何堆叠 Block。
+- [MiniMind `MiniMindBlock`](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L183) 展示两个残差分支的顺序。再看 [`MiniMindModel`](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L201) 堆叠 Block 和 [`MiniMindForCausalLM`](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L239) 生成词表 logits 的方式。
+- 验收时用第 1 步的 `[2, 64]` 输入，确认模型返回 `[2, 64, 6400]` 的 logits。
+
+### 4. 训练 Dense 模型并生成文本
+
+- [MiniMind `train_epoch`](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/trainer/train_pretrain.py#L24) 展示前向、反向传播和参数更新。初次训练先让固定小 batch 的交叉熵明显下降，然后用各自的 token 流计算训练和验证损失。
+- [MiniMind `generate`](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L269) 展示怎样从最后一个位置取得 logits、采样并把新 token 拼回输入。第一版可以在每次生成时直接对上下文窗口做完整前向。
 
 ### 5. 手写一个 MoE 层
 
