@@ -8,41 +8,67 @@ from tempfile import NamedTemporaryFile
 import torch
 from tokenizers import Tokenizer
 from torch.nn import functional as F
+from torch.nn.utils.rnn import pad_sequence
+from torch.utils.data import DataLoader, Dataset
 
-from data import load_token_ids, make_batch
+from data import load_token_ids
 from model.transformer import TransformerLM
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
+IGNORE_INDEX = -100
 
 
-def sample_batch(ids, seq_len, batch_size, rng, device):
-    starts = torch.randint(ids.numel() - seq_len, (batch_size,), generator=rng)
-    x, y = make_batch(ids, starts.tolist(), seq_len)
-    return x.to(device), y.to(device)
+class TokenWindowDataset(Dataset):
+    """Return adjacent input and target slices for one token window."""
+
+    def __init__(self, ids: torch.Tensor, seq_len: int) -> None:
+        self.ids = ids
+        self.seq_len = seq_len
+        self.num_targets = ids.numel() - 1
+
+    def __len__(self) -> int:
+        return (self.num_targets + self.seq_len - 1) // self.seq_len
+
+    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
+        if index < 0 or index >= len(self):
+            raise IndexError(index)
+        start = index * self.seq_len
+        end = min(start + self.seq_len, self.num_targets)
+        return self.ids[start:end], self.ids[start + 1 : end + 1]
+
+
+def collate_windows(windows):
+    """Right-pad inputs and mark padded targets for cross-entropy to ignore."""
+    inputs, targets = zip(*windows)
+    return (
+        pad_sequence(inputs, batch_first=True, padding_value=0),
+        pad_sequence(targets, batch_first=True, padding_value=IGNORE_INDEX),
+    )
 
 
 def next_token_loss(model, x, y):
     logits = model(x)
-    # make_batch already shifts the targets by one token.
-    return F.cross_entropy(logits.flatten(0, 1), y.flatten())
+    # The dataset already shifts the targets by one token.
+    return F.cross_entropy(logits.flatten(0, 1), y.flatten(), ignore_index=IGNORE_INDEX)
 
 
 @torch.inference_mode()
-def validation_loss(model, ids, args, device):
+def validation_loss(model, loader, device):
     was_training = model.training
     model.eval()
-    # Use the same validation positions every time so losses are comparable.
-    rng = torch.Generator().manual_seed(args.seed + 1)
-    total = 0.0
-    for _ in range(args.eval_batches):
-        x, y = sample_batch(ids, args.seq_len, args.batch_size, rng, device)
-        total += next_token_loss(model, x, y).item()
+    total_loss = 0.0
+    total_targets = 0
+    for x, y in loader:
+        batch_targets = (y != IGNORE_INDEX).sum().item()
+        x, y = x.to(device), y.to(device)
+        total_loss += next_token_loss(model, x, y).item() * batch_targets
+        total_targets += batch_targets
     model.train(was_training)
-    return total / args.eval_batches
+    return total_loss / total_targets
 
 
-def save_checkpoint(path, model, model_config, seq_len, step, val_loss):
+def save_checkpoint(path, model, model_config, seq_len, epoch, step, val_loss):
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         temporary_path = Path(stream.name)
@@ -52,6 +78,7 @@ def save_checkpoint(path, model, model_config, seq_len, step, val_loss):
                     "model_config": model_config,
                     "model_state_dict": model.state_dict(),
                     "seq_len": seq_len,
+                    "epoch": epoch,
                     "step": step,
                     "val_loss": val_loss,
                 },
@@ -68,18 +95,16 @@ def save_checkpoint(path, model, model_config, seq_len, step, val_loss):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--steps", type=int, default=600)
+    parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--seq-len", type=int, default=64)
     parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--eval-every", type=int, default=100)
-    parser.add_argument("--eval-batches", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--checkpoint", type=Path, default=PROJECT_DIR / "checkpoints/dense.pt")
     args = parser.parse_args()
-    if min(args.steps, args.batch_size, args.seq_len, args.eval_every, args.eval_batches) <= 0:
-        parser.error("steps, batch size, sequence length and evaluation settings must be positive")
+    if min(args.epochs, args.batch_size, args.seq_len) <= 0:
+        parser.error("epochs, batch size and sequence length must be positive")
     if not math.isfinite(args.lr) or args.lr <= 0:
         parser.error("--lr must be finite and positive")
 
@@ -90,8 +115,23 @@ def main():
     tokenizer = Tokenizer.from_file(str(PROJECT_DIR / "tokenizer/tokenizer.json"))
     train_ids = load_token_ids(PROJECT_DIR / "datasets/tinystories_train.jsonl", tokenizer)
     val_ids = load_token_ids(PROJECT_DIR / "datasets/tinystories_validation.jsonl", tokenizer)
-    if min(train_ids.numel(), val_ids.numel()) <= args.seq_len:
-        parser.error("both datasets must contain at least seq_len + 1 tokens")
+    if min(train_ids.numel(), val_ids.numel()) < 2:
+        parser.error("both datasets must contain at least two tokens")
+
+    train_loader = DataLoader(
+        TokenWindowDataset(train_ids, args.seq_len),
+        batch_size=args.batch_size,
+        shuffle=True,
+        drop_last=False,
+        generator=train_rng,
+        collate_fn=collate_windows,
+    )
+    val_loader = DataLoader(
+        TokenWindowDataset(val_ids, args.seq_len),
+        batch_size=args.batch_size,
+        drop_last=False,
+        collate_fn=collate_windows,
+    )
 
     model_config = {
         "vocab_size": tokenizer.get_vocab_size(),
@@ -104,39 +144,44 @@ def main():
     model = TransformerLM(**model_config).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     print(f"device={device} | train tokens={train_ids.numel():,} | val tokens={val_ids.numel():,}")
-    print(f"step 0 | val loss {validation_loss(model, val_ids, args, device):.4f}")
+    print(f"epoch 0 | step 0 | val loss {validation_loss(model, val_loader, device):.4f}")
 
     best_val_loss = math.inf
-    best_step = 0
-    total_train_loss = 0.0
-    steps_since_eval = 0
+    best_epoch = 0
+    step = 0
     model.train()
-    for step in range(1, args.steps + 1):
-        x, y = sample_batch(train_ids, args.seq_len, args.batch_size, train_rng, device)
-        optimizer.zero_grad(set_to_none=True)
-        loss = next_token_loss(model, x, y)
-        loss_value = loss.item()
-        if not math.isfinite(loss_value):
-            raise RuntimeError(f"non-finite training loss at step {step}")
-        loss.backward()
-        optimizer.step()
-        total_train_loss += loss_value
-        steps_since_eval += 1
+    for epoch in range(1, args.epochs + 1):
+        total_train_loss = 0.0
+        train_targets = 0
+        for x, y in train_loader:
+            batch_targets = (y != IGNORE_INDEX).sum().item()
+            x, y = x.to(device), y.to(device)
+            step += 1
+            optimizer.zero_grad(set_to_none=True)
+            loss = next_token_loss(model, x, y)
+            loss_value = loss.item()
+            if not math.isfinite(loss_value):
+                raise RuntimeError(f"non-finite training loss at epoch {epoch}, step {step}")
+            loss.backward()
+            optimizer.step()
 
-        if step % args.eval_every == 0 or step == args.steps:
-            train_loss = total_train_loss / steps_since_eval
-            val_loss = validation_loss(model, val_ids, args, device)
-            if not math.isfinite(val_loss):
-                raise RuntimeError(f"non-finite validation loss at step {step}")
-            if val_loss < best_val_loss:
-                save_checkpoint(args.checkpoint, model, model_config, args.seq_len, step, val_loss)
-                best_val_loss = val_loss
-                best_step = step
-            print(f"step {step} | train loss {train_loss:.4f} | val loss {val_loss:.4f}")
-            total_train_loss = 0.0
-            steps_since_eval = 0
+            total_train_loss += loss_value * batch_targets
+            train_targets += batch_targets
 
-    print(f"best checkpoint: {args.checkpoint} | step {best_step} | val loss {best_val_loss:.4f}")
+        train_loss = total_train_loss / train_targets
+        val_loss = validation_loss(model, val_loader, device)
+        if not math.isfinite(val_loss):
+            raise RuntimeError(f"non-finite validation loss at epoch {epoch}")
+        if val_loss < best_val_loss:
+            save_checkpoint(args.checkpoint, model, model_config, args.seq_len, epoch, step, val_loss)
+            best_val_loss = val_loss
+            best_epoch = epoch
+        print(
+            f"epoch {epoch}/{args.epochs} | step {step} | train targets {train_targets:,} | "
+            f"train loss {train_loss:.4f} | val loss {val_loss:.4f}"
+        )
+
+    print(f"best checkpoint: {args.checkpoint} | epoch {best_epoch} | val loss {best_val_loss:.4f}")
 
 
 if __name__ == "__main__":
