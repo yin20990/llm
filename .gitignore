@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+
+/datasets/*
+!/datasets/.gitkeep
+/checkpoints/*
+!/checkpoints/.gitkeep
