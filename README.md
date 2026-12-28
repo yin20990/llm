@@ -9,8 +9,7 @@
 | `data.py` | 接入 tokenizer、训练样本切片和 batch 组装 | 第 1 步 |
 | `tokenizer/tokenizer.json` | MiniMind 词表和分词规则 | 第 1 步 |
 | `datasets/` | 放下载的语料或自己准备的文本 | 完成张量练习后使用 |
-| `model/attention.py` | 因果 GQA、Q/K RMSNorm 和 RoPE | 第 2 步 |
-| `model/transformer.py` | RMSNorm、SwiGLU、Transformer Block 和语言模型 | 第 3 步 |
+| `model/transformer.py` | 因果 GQA、RoPE、RMSNorm、SwiGLU、Transformer Block 和语言模型 | 第 2、3 步 |
 | `train.py` | Dense 模型的训练、验证和保存权重 | 第 4 步 |
 | `generate.py` | 用 Dense 模型逐 token 生成文本 | 第 4 步 |
 | `model/moe.py` | Top-K 路由、专家分发、输出汇总和负载均衡损失 | 第 5 步 |
@@ -62,6 +61,8 @@ python data.py
 **标签只移位一次。** MiniMind 把这一步放在[模型计算 loss 的位置](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L250)。本项目在 `make_batch` 里已经移好 `y`，训练时把每个位置的 logits 与对应的 `y` 直接交给交叉熵。
 
 ### 2. 手写因果注意力
+
+第 2、3 步的实现都在 `model/transformer.py`。Q、K、Transformer Block 和模型末尾都使用文件中的手写 `RMSNorm`。
 
 - [MiniMind `Attention.forward`](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L111) 展示 Q、K、V 的投影、拆头、Q/K RMSNorm、RoPE 和 GQA。
 - [手算 attention 的分支](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L127) 展示缩放分数、因果掩码、softmax 和对 V 的加权。输入 `[B, T, 128]` 时，Q 拆成 4 个头，K 和 V 各拆成 2 个头，输出回到 `[B, T, 128]`。
