@@ -1,4 +1,4 @@
-"""Train the Dense Transformer on the project's TinyStories data."""
+"""Train the Dense or final-block MoE Transformer on TinyStories."""
 
 import argparse
 import math
@@ -47,10 +47,13 @@ def collate_windows(windows):
     )
 
 
-def next_token_loss(model, x, y):
-    logits = model(x)
+def token_cross_entropy(logits, y):
     # The dataset already shifts the targets by one token.
     return F.cross_entropy(logits.flatten(0, 1), y.flatten(), ignore_index=IGNORE_INDEX)
+
+
+def next_token_loss(model, x, y):
+    return token_cross_entropy(model(x), y)
 
 
 @torch.inference_mode()
@@ -101,12 +104,19 @@ def main():
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--checkpoint", type=Path, default=PROJECT_DIR / "checkpoints/dense.pt")
+    parser.add_argument("--moe", action="store_true", help="use MoE in the final block")
+    parser.add_argument("--moe-aux-weight", type=float, default=0.01)
+    parser.add_argument("--checkpoint", type=Path)
     args = parser.parse_args()
     if min(args.epochs, args.batch_size, args.seq_len) <= 0:
         parser.error("epochs, batch size and sequence length must be positive")
     if not math.isfinite(args.lr) or args.lr <= 0:
         parser.error("--lr must be finite and positive")
+    if not math.isfinite(args.moe_aux_weight) or args.moe_aux_weight < 0:
+        parser.error("--moe-aux-weight must be finite and nonnegative")
+    if args.checkpoint is None:
+        filename = "moe.pt" if args.moe else "dense.pt"
+        args.checkpoint = PROJECT_DIR / "checkpoints" / filename
 
     device = torch.device(args.device)
     torch.manual_seed(args.seed)
@@ -140,6 +150,7 @@ def main():
         "n_heads": 4,
         "n_kv_heads": 2,
         "ffn_dim": 256,
+        "use_moe": args.moe,
     }
     model = TransformerLM(**model_config).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
@@ -152,20 +163,33 @@ def main():
     model.train()
     for epoch in range(1, args.epochs + 1):
         total_train_loss = 0.0
+        total_aux_loss = 0.0
+        epoch_expert_counts = None
         train_targets = 0
         for x, y in train_loader:
             batch_targets = (y != IGNORE_INDEX).sum().item()
             x, y = x.to(device), y.to(device)
             step += 1
             optimizer.zero_grad(set_to_none=True)
-            loss = next_token_loss(model, x, y)
+            if args.moe:
+                logits, counts, aux_loss = model(
+                    x, token_mask=y.ne(IGNORE_INDEX), return_moe_stats=True
+                )
+                lm_loss = token_cross_entropy(logits, y)
+                loss = lm_loss + args.moe_aux_weight * aux_loss
+                total_aux_loss += aux_loss.item() * batch_targets
+                epoch_expert_counts = (
+                    counts if epoch_expert_counts is None else epoch_expert_counts + counts
+                )
+            else:
+                lm_loss = loss = next_token_loss(model, x, y)
             loss_value = loss.item()
             if not math.isfinite(loss_value):
                 raise RuntimeError(f"non-finite training loss at epoch {epoch}, step {step}")
             loss.backward()
             optimizer.step()
 
-            total_train_loss += loss_value * batch_targets
+            total_train_loss += (lm_loss.item() if args.moe else loss_value) * batch_targets
             train_targets += batch_targets
 
         train_loss = total_train_loss / train_targets
@@ -180,6 +204,11 @@ def main():
             f"epoch {epoch}/{args.epochs} | step {step} | train targets {train_targets:,} | "
             f"train loss {train_loss:.4f} | val loss {val_loss:.4f}"
         )
+        if epoch_expert_counts is not None:
+            print(
+                f"  aux loss {total_aux_loss / train_targets:.4f} | "
+                f"expert assignments {epoch_expert_counts.tolist()}"
+            )
 
     print(f"best checkpoint: {args.checkpoint} | epoch {best_epoch} | val loss {best_val_loss:.4f}")
 

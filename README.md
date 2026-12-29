@@ -9,10 +9,11 @@
 | `data.py` | 接入 tokenizer、训练样本切片和 batch 组装 | 第 1 步 |
 | `tokenizer/tokenizer.json` | MiniMind 词表和分词规则 | 第 1 步 |
 | `datasets/` | 放下载的语料或自己准备的文本 | 完成张量练习后使用 |
-| `model/transformer.py` | 因果 GQA、RoPE、RMSNorm、SwiGLU、Transformer Block 和语言模型 | 第 2、3 步 |
-| `train.py` | Dense 模型的训练、验证和保存权重 | 第 4 步 |
+| `model/transformer.py` | 因果 GQA、RoPE、RMSNorm、Transformer Block 和语言模型 | 第 2、3 步 |
+| `model/ffn.py` | Dense 和 MoE 专家共用的 SwiGLU | 第 3、5 步 |
+| `train.py` | Dense 和 MoE 的训练、验证和保存权重 | 第 4、6 步 |
 | `generate.py` | 用 Dense 模型逐 token 生成文本 | 第 4 步 |
-| `model/moe.py` | Top-K 路由、专家分发、输出汇总和负载均衡损失 | 第 5 步 |
+| `model/moe.py` | Top-2 路由、专家分发、加权汇总和负载均衡损失 | 第 5、6 步 |
 | `checkpoints/` | 保存训练生成的权重 | 开始保存权重时使用 |
 
 表中列出了后续要写的文件。当前从 `data.py` 开始。
@@ -82,6 +83,10 @@ python data.py
 
 ### 5. 手写一个 MoE 层
 
+运行 `python -m model.moe` 可以单独检查这层。输入 `[2, 8, 128]`，输出形状相同，专家分配总数为 32。前向返回 `(output, expert_counts)`，反向检查路由器和收到 token 的专家是否有梯度。
+
+`model/ffn.py` 定义单个 SwiGLU，`model/moe.py` 决定每个 token 调用哪些专家，并把输出加权合并。分工参考 [Hugging Face 的 Qwen3 MoE 实现](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen3_moe/modeling_qwen3_moe.py)和 [Megatron Core 的路由与分发设计](https://docs.nvidia.com/megatron/moe)。
+
 - [MiniMind `MOEFeedForward.forward`](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L156) 展示展平 token、路由打分、Top-K、分发和加权汇总。重点看 `token_idx` 怎样选出送往某个专家的 token，以及 `index_add_` 怎样把结果累加回原位置。
 - 练习时用 4 个专家，每个 token 选 2 个。检查输出形状，并确认专家接收计数之和等于 `B × T × 2`。
 
@@ -90,3 +95,13 @@ python data.py
 - [Block 选择 FFN 的位置](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L189) 展示 MiniMind 如何在 Dense FFN 和 MoE 之间切换。本项目按层号只把最后一个 Block 的 FFN 换成 MoE。
 - [负载均衡辅助损失](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L176) 展示如何用专家选择频率和路由概率算辅助项。
 - [预训练循环合并 loss 的位置](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/trainer/train_pretrain.py#L33) 展示如何把语言模型损失与辅助损失相加。先验证前向和反向，再接入辅助项。
+
+
+用 `--moe` 让最后一个 Transformer Block 的 FFN 使用四专家 Top-2 MoE。训练时根据 `y != -100` 选出真实 token，计算每个专家的分配占比 `f_i` 和 Top-2 前平均路由概率 `p_i`。辅助损失为 `4 * sum(f_i * p_i)`。训练目标使用 `交叉熵 + 0.01 * 辅助损失`，验证只统计交叉熵，方便与 Dense 对照。
+
+```bash
+python train.py --moe --epochs 1 --moe-aux-weight 0.01
+python generate.py --checkpoint checkpoints/moe.pt --prompt "Once upon a time"
+```
+
+每轮日志会列出四个专家的分配次数。它们的总和应等于这一轮的有效训练 token 数乘以 2。MoE 默认保存到 `checkpoints/moe.pt`，生成时从 checkpoint 的 `model_config` 读取模型类型。

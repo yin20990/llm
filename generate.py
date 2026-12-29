@@ -1,4 +1,4 @@
-"""Continue a prompt with a trained Dense Transformer checkpoint."""
+"""Continue a prompt with a trained Dense or MoE Transformer checkpoint."""
 
 import argparse
 import math
