@@ -2,6 +2,7 @@
 
 import argparse
 import math
+from dataclasses import asdict
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -12,7 +13,8 @@ from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader, Dataset
 
 from data import load_token_ids
-from model.transformer import TransformerLM
+from model.config import TransformerConfig
+from model.transformer import LLM_test
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -143,16 +145,10 @@ def main():
         collate_fn=collate_windows,
     )
 
-    model_config = {
-        "vocab_size": tokenizer.get_vocab_size(),
-        "d_model": 128,
-        "n_layers": 4,
-        "n_heads": 4,
-        "n_kv_heads": 2,
-        "ffn_dim": 256,
-        "use_moe": args.moe,
-    }
-    model = TransformerLM(**model_config).to(device)
+    model_config = asdict(
+        TransformerConfig(vocab_size=tokenizer.get_vocab_size(), use_moe=args.moe)
+    )
+    model = LLM_test(**model_config).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     print(f"device={device} | train tokens={train_ids.numel():,} | val tokens={val_ids.numel():,}")
     print(f"epoch 0 | step 0 | val loss {validation_loss(model, val_loader, device):.4f}")

@@ -9,21 +9,26 @@
 | `data.py` | 接入 tokenizer、训练样本切片和 batch 组装 | 第 1 步 |
 | `tokenizer/tokenizer.json` | MiniMind 词表和分词规则 | 第 1 步 |
 | `datasets/` | 放下载的语料或自己准备的文本 | 完成张量练习后使用 |
-| `model/transformer.py` | 因果 GQA、RoPE、RMSNorm、Transformer Block 和语言模型 | 第 2、3 步 |
-| `model/ffn.py` | Dense 和 MoE 专家共用的 SwiGLU | 第 3、5 步 |
+| `model/attention.py` | 因果 GQA、RoPE 和模型共用的 RMSNorm | 第 2、3 步 |
+| `model/config.py` | 模型结构的默认配置 | 第 3 步 |
+| `model/ffn.py` | SwiGLU、Top-2 专家路由和负载均衡损失 | 第 3、5、6 步 |
+| `model/transformer.py` | Transformer Block、嵌入、层堆叠和语言模型输出 | 第 3、6 步 |
 | `train.py` | Dense 和 MoE 的训练、验证和保存权重 | 第 4、6 步 |
-| `generate.py` | 用 Dense 模型逐 token 生成文本 | 第 4 步 |
-| `model/moe.py` | Top-2 路由、专家分发、加权汇总和负载均衡损失 | 第 5、6 步 |
+| `generate.py` | 用 Dense 或 MoE 模型逐 token 生成文本 | 第 4、6 步 |
 | `checkpoints/` | 保存训练生成的权重 | 开始保存权重时使用 |
 
-表中列出了后续要写的文件。当前从 `data.py` 开始。
+模型结构参数集中在 `model/config.py`，Block 和完整模型在 `model/transformer.py` 组装。训练把结构配置存为 checkpoint 中的 `model_config` 字典，推理读取它来重建模型。
+
+配置与模型定义的分工参考 Qwen3 MoE。注意力组件负责 Q/K RMSNorm、RoPE 和 GQA，Decoder Block 负责组合注意力与前馈层。 [Qwen3 MoE 配置](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen3_moe/configuration_qwen3_moe.py) · [Qwen3 MoE 模型](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen3_moe/modeling_qwen3_moe.py)
+
+Dense 与 MoE 共用 Decoder Block，模型根据层号选择该层的 FFN。当前小模型开启 MoE 时只在最后一层启用四专家 Top-2 路由。 [DeepSeek-V3 的 Block 和 MoE](https://github.com/deepseek-ai/DeepSeek-V3/blob/main/inference/model.py)
 
 ## 第 1 步
 
 ```bash
-cd /root/code/llm-decoder-only
+cd /test/llm-decoder-only
 source /root/miniconda3/etc/profile.d/conda.sh
-conda activate llm
+conda activate test
 python data.py
 ```
 
@@ -63,7 +68,7 @@ python data.py
 
 ### 2. 手写因果注意力
 
-第 2、3 步的实现都在 `model/transformer.py`。Q、K、Transformer Block 和模型末尾都使用文件中的手写 `RMSNorm`。
+从 `model/attention.py` 的 `CausalSelfAttention` 开始。这个文件把 Q/K 的 RoPE 应用和因果注意力放在一起。
 
 - [MiniMind `Attention.forward`](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L111) 展示 Q、K、V 的投影、拆头、Q/K RMSNorm、RoPE 和 GQA。
 - [手算 attention 的分支](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L127) 展示缩放分数、因果掩码、softmax 和对 V 的加权。输入 `[B, T, 128]` 时，Q 拆成 4 个头，K 和 V 各拆成 2 个头，输出回到 `[B, T, 128]`。
@@ -83,9 +88,9 @@ python data.py
 
 ### 5. 手写一个 MoE 层
 
-运行 `python -m model.moe` 可以单独检查这层。输入 `[2, 8, 128]`，输出形状相同，专家分配总数为 32。前向返回 `(output, expert_counts)`，反向检查路由器和收到 token 的专家是否有梯度。
+可直接实例化 `model.ffn.MOEFeedForward(128, 256)` 检查这层。输入 `[2, 8, 128]`，输出形状相同，专家分配总数为 32。前向返回 `(output, expert_counts)`，反向检查路由器和收到 token 的专家是否有梯度。
 
-`model/ffn.py` 定义单个 SwiGLU，`model/moe.py` 决定每个 token 调用哪些专家，并把输出加权合并。分工参考 [Hugging Face 的 Qwen3 MoE 实现](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen3_moe/modeling_qwen3_moe.py)和 [Megatron Core 的路由与分发设计](https://docs.nvidia.com/megatron/moe)。
+`model/ffn.py` 中的 `FeedForward` 实现单个 SwiGLU 前馈层。`MOEFeedForward` 用它构建专家，负责把 token 分发给选中的专家，并将结果加权汇总。 [Megatron Core 的路由与分发设计](https://docs.nvidia.com/megatron/moe)
 
 - [MiniMind `MOEFeedForward.forward`](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/model/model_minimind.py#L156) 展示展平 token、路由打分、Top-K、分发和加权汇总。重点看 `token_idx` 怎样选出送往某个专家的 token，以及 `index_add_` 怎样把结果累加回原位置。
 - 练习时用 4 个专家，每个 token 选 2 个。检查输出形状，并确认专家接收计数之和等于 `B × T × 2`。
