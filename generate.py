@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 from tokenizers import Tokenizer
 
-from model.transformer import LLM_test
+from model.minimodel import minimodel
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -40,24 +40,28 @@ def generate(model, tokens, seq_len, max_new_tokens, eos_id, temperature, top_k)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, default=PROJECT_DIR / "checkpoints/dense.pt")
-    parser.add_argument("--prompt", required=True)
     parser.add_argument("--max-new-tokens", type=int, default=80)
     parser.add_argument("--temperature", type=float, default=0.8, help="0 selects greedy decoding")
     parser.add_argument("--top-k", type=int, default=40, help="0 disables top-k filtering")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
-    if not args.prompt.strip():
-        parser.error("--prompt must contain text")
     if args.max_new_tokens < 0 or args.top_k < 0:
         parser.error("--max-new-tokens and --top-k must be nonnegative")
     if not math.isfinite(args.temperature) or args.temperature < 0:
         parser.error("--temperature must be finite and nonnegative")
 
+    try:
+        prompt = input("Prompt> ")
+    except EOFError:
+        parser.error("no prompt received on standard input")
+    if not prompt.strip():
+        parser.error("prompt must contain text")
+
     tokenizer = Tokenizer.from_file(str(PROJECT_DIR / "tokenizer/tokenizer.json"))
-    prompt_ids = tokenizer.encode(args.prompt, add_special_tokens=False).ids
+    prompt_ids = tokenizer.encode(prompt, add_special_tokens=False).ids
     if not prompt_ids:
-        parser.error("--prompt did not produce any tokens")
+        parser.error("prompt did not produce any tokens")
     eos_id = tokenizer.token_to_id("<|im_end|>")
     if eos_id is None:
         raise ValueError("tokenizer is missing <|im_end|>")
@@ -68,7 +72,7 @@ def main():
     if tokenizer.get_vocab_size() != model_config["vocab_size"]:
         raise ValueError("tokenizer vocabulary size differs from the checkpoint")
     device = torch.device(args.device)
-    model = LLM_test(**model_config)
+    model = minimodel(**model_config)
     model.load_state_dict(checkpoint["model_state_dict"])
     model.to(device).eval()
 

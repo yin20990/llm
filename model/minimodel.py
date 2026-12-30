@@ -37,7 +37,7 @@ class TransformerBlock(nn.Module):
         return x + self.ffn(ffn_input)
 
 
-class LLM_test(nn.Module):
+class minimodel(nn.Module):
     """Map token IDs [B, T] to next-token logits [B, T, vocab_size]."""
 
     def __init__(

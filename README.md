@@ -12,12 +12,12 @@
 | `model/attention.py` | 因果 GQA、RoPE 和模型共用的 RMSNorm | 第 2、3 步 |
 | `model/config.py` | 模型结构的默认配置 | 第 3 步 |
 | `model/ffn.py` | SwiGLU、Top-2 专家路由和专家计算 | 第 3、5、6 步 |
-| `model/transformer.py` | Transformer Block、嵌入、层堆叠和语言模型输出 | 第 3、6 步 |
+| `model/minimodel.py` | Transformer Block、嵌入、层堆叠和语言模型输出 | 第 3、6 步 |
 | `train.py` | Dense 和 MoE 的训练、验证和保存权重 | 第 4、6 步 |
 | `generate.py` | 用 Dense 或 MoE 模型逐 token 生成文本 | 第 4、6 步 |
 | `checkpoints/` | 保存训练生成的权重 | 开始保存权重时使用 |
 
-模型结构参数集中在 `model/config.py`，Block 和完整模型在 `model/transformer.py` 组装。训练把结构配置存为 checkpoint 中的 `model_config` 字典，推理读取它来重建模型。
+模型结构参数集中在 `model/config.py`，Block 和完整模型在 `model/minimodel.py` 组装。训练把结构配置存为 checkpoint 中的 `model_config` 字典，推理读取它来重建模型。
 
 配置与模型定义的分工参考 Qwen3 MoE。注意力组件负责 Q/K RMSNorm、RoPE 和 GQA，Decoder Block 负责组合注意力与前馈层。 [Qwen3 MoE 配置](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen3_moe/configuration_qwen3_moe.py) · [Qwen3 MoE 模型](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen3_moe/modeling_qwen3_moe.py)
 
@@ -108,7 +108,101 @@ python data.py
 
 ```bash
 python train.py --moe --epochs 1 --moe-aux-weight 0.01
-python generate.py --checkpoint checkpoints/moe.pt --prompt "Once upon a time"
+python generate.py --checkpoint checkpoints/moe.pt
 ```
 
+运行生成脚本后，在 `Prompt>` 输入要续写的文本并回车。
+
 每轮日志会列出四个专家的分配次数。它们的总和应等于这一轮的有效训练 token 数乘以 2。MoE 默认保存到 `checkpoints/moe.pt`，生成时从 checkpoint 的 `model_config` 读取模型类型。
+
+## 第 7 步：用 SFT 让模型对话
+
+SFT（监督微调）从已经预训练的 checkpoint 开始，把「用户提问」放进上下文，监督模型生成「助手回答」。第一版做单轮对话，沿用当前 tokenizer、decoder-only 模型和 next-token 预测。可以先用 Dense checkpoint 跑通，再用同一套流程微调 MoE。下面列出的新文件和命令对应各阶段要实现的内容。
+
+| 文件 | 这一步要写的内容 |
+| --- | --- |
+| `chat_template.py` | 训练和生成共用的角色格式、提示词编码 |
+| `sft_data.py` | 读取对话 JSONL，构造标签，组装 batch |
+| `train_sft.py` | 加载预训练权重，训练并保存 SFT checkpoint |
+| `chat.py` | 接收用户问题，调用现有的 `generate()`，显示助手回答 |
+
+### 7.1 准备少量单轮对话
+
+创建 `datasets/sft_train.jsonl` 和 `datasets/sft_validation.jsonl`。每行是一段对话，第一版固定一个 `user` 接一个 `assistant`。先准备几条简短的训练对话和若干套独立验证问题。沿用目前 TinyStories 的英文预训练权重时，可以先用简短英文问答。
+
+```jsonl
+{"messages":[{"role":"user","content":"Tell me a tiny story."},{"role":"assistant","content":"A little fox shared its lunch with a lost bird."}]}
+{"messages":[{"role":"user","content":"What did the rabbit find?"},{"role":"assistant","content":"The rabbit found a red leaf."}]}
+```
+
+验收时先读出一行，检查角色顺序和非空内容。后面用完整的训练、验证文件分别跑数据加载。
+
+### 7.2 用同一个模板构造训练和生成的提示词
+
+在 `chat_template.py` 写 `encode_chat_prompt(tokenizer, question)`，按下面的格式生成提示词。最后一行是助手的开头，行末有一个换行。
+
+```text
+<|im_start|>user
+Tell me a tiny story.<|im_end|>
+<|im_start|>assistant
+```
+
+- 用 `tokenizer.encode(prompt, add_special_tokens=False).ids` 得到 `prompt_ids`。训练和生成都调用这一函数，角色标记与换行保持一致。
+- 训练时，再把助手正文单独编码成 `answer_ids`，并用 `tokenizer.token_to_id("<|im_end|>")` 查出结束标记。助手回复的 token 序列是 `answer_ids + [eos_id]`。
+- 验收时打印或解码一条提示词，确认已有 tokenizer 把两个角色标记识别成独立的特殊 token。上述故事例子在当前上下文长度 64 内放得下。
+
+### 7.3 构造只监督助手回复的标签
+
+在 `sft_data.py` 让每行对话产生一对 `x, y`。先给完整序列标出监督位置，再沿用预训练时的下一 token 移位。
+
+```python
+reply_ids = answer_ids + [eos_id]
+ids = prompt_ids + reply_ids
+labels = [IGNORE_INDEX] * len(prompt_ids) + reply_ids
+
+x = torch.tensor(ids[:-1], dtype=torch.long)
+y = torch.tensor(labels[1:], dtype=torch.long)
+```
+
+这里 `IGNORE_INDEX = -100`。用户问题和角色头仍留在 `x` 中，供模型阅读。交叉熵监督助手正文和结束标记。最容易弄错的是第一个答案 token：它的预测位置在助手角色头的最后一个 token 上，所以 `y[len(prompt_ids) - 1]` 应该等于 `answer_ids[0]`。第一版可以跳过超过 `seq_len` 的完整样本并打印跳过数，以保留完整回答和结束标记。
+
+用 `DataLoader` 右侧补齐一个 batch。沿用 `train.py` 的补齐规则：`x` 尾部填 `0`，`y` 尾部填 `-100`。SFT 的 collate 要从补齐前的样本长度额外返回 `input_valid`，形状为 `[B, T]`。
+
+| 掩码 | 如何得到 | 用途 |
+| --- | --- | --- |
+| `loss_valid` | `y.ne(IGNORE_INDEX)` | 筛出助手回答及结束标记的预测位置，计算交叉熵 |
+| `input_valid` | `torch.arange(T)[None, :] < lengths[:, None]` | 筛出实际输入位置，计算 MoE 路由统计和辅助损失 |
+
+这里的 `lengths` 是每条 `x` 补齐前的长度。用户问题、角色标记等真实输入会占用专家算力，因此 MoE 用 `input_valid` 统计。两个掩码应跟随 `x`、`y` 移到相同设备。
+
+验收时拿两条长度不同的对话。检查补齐后 `x.shape == y.shape == input_valid.shape`。过滤掉 `y` 中的 `-100` 后，剩下的 ID 应等于助手正文加结束标记。再确认真实提示词位置的 `input_valid` 为真，尾部 padding 为假。
+
+### 7.4 加载预训练权重，跑一次 SFT
+
+在 `train_sft.py` 复用 `train.py` 的 `token_cross_entropy`、`moe_load_balancing_loss` 和 `save_checkpoint`。新增 `--init-checkpoint` 指定预训练权重，`--checkpoint` 指定微调后的输出。模型类型、层数等从预训练 checkpoint 的 `model_config` 读取，用 `model/minimodel.py` 里的 `minimodel(**model_config)` 重建模型。旧 Dense checkpoint 缺少 `use_moe` 时沿用 `generate.py` 的 `False` 默认值。用 `load_state_dict` 加载 `model_state_dict`，再创建 SFT 的优化器。
+
+- Dense 用 `token_cross_entropy(logits, y, loss_valid)` 反传。
+- MoE 从 `model(x)` 取出 `(logits, expert_ids, routing_probs)`。交叉熵用 `loss_valid`，负载均衡损失和专家计数用 `moe_load_balancing_loss(expert_ids, routing_probs, input_valid)`，用 `loss = lm_loss + moe_aux_weight * aux_loss` 反传，系数可以沿用预训练的 `0.01`。
+- 验证只汇报助手 token 的交叉熵，用该指标选择 checkpoint。用 `loss_valid.sum()` 对各 batch 的平均交叉熵做加权。
+
+实现入口后，可以先用 `--lr 1e-4` 做短跑，沿用预训练的上下文长度 64。预训练和 SFT 使用不同的 checkpoint 文件名。
+
+```bash
+python train_sft.py --init-checkpoint checkpoints/dense.pt --checkpoint checkpoints/dense_sft.pt --epochs 1 --lr 1e-4
+```
+
+验收时先挑两三条对话反复训练，确认助手交叉熵能下降，且 `dense_sft.pt` 能重新加载。再换回独立的训练集和验证集。测试 MoE 时，专家分配数之和应等于 `2 * input_valid.sum()`，也就是每个真实输入 token 分配到两个专家。
+
+### 7.5 复用生成循环来回答问题
+
+在 `chat.py` 读取 SFT checkpoint，用第 7.2 步的 `encode_chat_prompt` 编码用户提问。此时输入只到助手角色头。复用 `generate.py` 的 `generate()`，传入 tokenizer 的 `<|im_end|>` ID 作为停止条件。现有生成函数返回提示词和生成内容的完整 ID 序列，因此解码 `output_ids[len(prompt_ids):]` 就只显示助手回复。
+
+实现入口后，先用贪心解码方便复查：
+
+```bash
+python chat.py --checkpoint checkpoints/dense_sft.pt --prompt "Tell me a tiny story." --temperature 0
+```
+
+验收先用训练中见过的短问题，检查模型能生成助手正文并遇到结束标记。再试独立验证问题，检查它能否给出与问题相关的回复。小样本主要用于验证标签、格式和停止逻辑。单轮跑通后，再把对话历史放进同一个模板，并在每条助手回答的位置生成监督标签。
+
+可以对照 [MiniMind 的 SFT 数据集代码](https://github.com/jingyaogong/minimind/blob/6c774d858ac7069e89c45c9968420438df8d0bb8/dataset/lm_dataset.py#L61)，重点看它如何为对话角色构造标签。

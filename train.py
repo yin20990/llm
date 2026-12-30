@@ -14,7 +14,7 @@ from torch.utils.data import DataLoader, Dataset
 
 from data import load_token_ids
 from model.config import TransformerConfig
-from model.transformer import LLM_test
+from model.minimodel import minimodel
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -162,7 +162,7 @@ def main():
     model_config = asdict(
         TransformerConfig(vocab_size=tokenizer.get_vocab_size(), use_moe=args.moe)
     )
-    model = LLM_test(**model_config).to(device)
+    model = minimodel(**model_config).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     print(f"device={device} | train tokens={train_ids.numel():,} | val tokens={val_ids.numel():,}")
     print(f"epoch 0 | step 0 | val loss {validation_loss(model, val_loader, device):.4f}")
@@ -172,7 +172,7 @@ def main():
     step = 0
     model.train()
     for epoch in range(1, args.epochs + 1):
-        total_train_loss = 0.0
+        total_lm_loss = 0.0
         total_aux_loss = 0.0
         epoch_expert_counts = None
         train_targets = 0
@@ -183,28 +183,26 @@ def main():
             step += 1
             optimizer.zero_grad(set_to_none=True)
             output = model(x)
+            logits = output[0] if args.moe else output
+            lm_loss = token_cross_entropy(logits, y, valid)
+            loss = lm_loss
             if args.moe:
-                logits, expert_ids, routing_probs = output
-                lm_loss = token_cross_entropy(logits, y, valid)
+                _, expert_ids, routing_probs = output
                 aux_loss, counts = moe_load_balancing_loss(expert_ids, routing_probs, valid)
                 loss = lm_loss + args.moe_aux_weight * aux_loss
                 total_aux_loss += aux_loss.item() * batch_targets
                 epoch_expert_counts = (
                     counts if epoch_expert_counts is None else epoch_expert_counts + counts
                 )
-            else:
-                logits = output
-                lm_loss = loss = token_cross_entropy(logits, y, valid)
-            loss_value = loss.item()
-            if not math.isfinite(loss_value):
+            if not math.isfinite(loss.item()):
                 raise RuntimeError(f"non-finite training loss at epoch {epoch}, step {step}")
             loss.backward()
             optimizer.step()
 
-            total_train_loss += (lm_loss.item() if args.moe else loss_value) * batch_targets
+            total_lm_loss += lm_loss.item() * batch_targets
             train_targets += batch_targets
 
-        train_loss = total_train_loss / train_targets
+        train_lm_loss = total_lm_loss / train_targets
         val_loss = validation_loss(model, val_loader, device)
         if not math.isfinite(val_loss):
             raise RuntimeError(f"non-finite validation loss at epoch {epoch}")
@@ -214,7 +212,7 @@ def main():
             best_epoch = epoch
         print(
             f"epoch {epoch}/{args.epochs} | step {step} | train targets {train_targets:,} | "
-            f"train loss {train_loss:.4f} | val loss {val_loss:.4f}"
+            f"train lm loss {train_lm_loss:.4f} | val loss {val_loss:.4f}"
         )
         if epoch_expert_counts is not None:
             print(
