@@ -45,14 +45,8 @@ class MOEFeedForward(nn.Module):
         weights = weights / weights.sum(dim=-1, keepdim=True)
         return weights, expert_ids, probabilities
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        *,
-        token_mask: torch.Tensor | None = None,
-        return_aux_loss: bool = False,
-    ):
-        """Return mixed activations, expert counts, and optionally the balancing loss."""
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return activations [B, T, D], Top-K IDs, and all routing probabilities."""
         if x.ndim != 3:
             raise ValueError("MOEFeedForward expects an input of shape [B, T, D]")
 
@@ -68,22 +62,9 @@ class MOEFeedForward(nn.Module):
             weighted_output = expert_output * expert_weights
             mixed.index_add_(0, token_ids, weighted_output.to(mixed.dtype))
 
-        if token_mask is not None:
-            if token_mask.shape != x.shape[:2] or token_mask.dtype != torch.bool:
-                raise ValueError("token_mask must be boolean with shape [B, T]")
-            valid = token_mask.flatten()
-            expert_ids = expert_ids[valid]
-            probabilities = probabilities[valid]
-
-        expert_counts = torch.bincount(
-            expert_ids.flatten(), minlength=self.num_experts
+        batch_size, seq_len, _ = x.shape
+        return (
+            mixed.reshape_as(x),
+            expert_ids.reshape(batch_size, seq_len, self.top_k),
+            probabilities.reshape(batch_size, seq_len, self.num_experts),
         )
-        output = mixed.reshape_as(x)
-        if not return_aux_loss:
-            return output, expert_counts
-
-        # Divide by all Top-K assignments so the expert fractions sum to one.
-        fractions = expert_counts.to(probabilities.dtype) / max(expert_ids.numel(), 1)
-        mean_probs = probabilities.sum(dim=0) / max(probabilities.size(0), 1)
-        aux_loss = self.num_experts * (fractions * mean_probs).sum()
-        return output, expert_counts, aux_loss

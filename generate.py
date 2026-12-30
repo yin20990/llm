@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 from tokenizers import Tokenizer
 
-from model.transformer import TransformerLM
+from model.transformer import LLM_test
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -17,7 +17,9 @@ PROJECT_DIR = Path(__file__).resolve().parent
 def generate(model, tokens, seq_len, max_new_tokens, eos_id, temperature, top_k):
     for _ in range(max_new_tokens):
         context = tokens[:, -seq_len:]
-        logits = model(context)[:, -1, :]
+        output = model(context)
+        logits = output[0] if isinstance(output, tuple) else output
+        logits = logits[:, -1, :]
 
         if temperature == 0:
             next_token = logits.argmax(dim=-1, keepdim=True)
@@ -61,11 +63,12 @@ def main():
         raise ValueError("tokenizer is missing <|im_end|>")
 
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-    model_config = checkpoint["model_config"]
+    # Older Dense checkpoints predate the use_moe setting.
+    model_config = {"use_moe": False, **checkpoint["model_config"]}
     if tokenizer.get_vocab_size() != model_config["vocab_size"]:
         raise ValueError("tokenizer vocabulary size differs from the checkpoint")
     device = torch.device(args.device)
-    model = TransformerLM(**model_config)
+    model = LLM_test(**model_config)
     model.load_state_dict(checkpoint["model_state_dict"])
     model.to(device).eval()
 

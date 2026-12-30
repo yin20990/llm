@@ -11,7 +11,7 @@
 | `datasets/` | 放下载的语料或自己准备的文本 | 完成张量练习后使用 |
 | `model/attention.py` | 因果 GQA、RoPE 和模型共用的 RMSNorm | 第 2、3 步 |
 | `model/config.py` | 模型结构的默认配置 | 第 3 步 |
-| `model/ffn.py` | SwiGLU、Top-2 专家路由和负载均衡损失 | 第 3、5、6 步 |
+| `model/ffn.py` | SwiGLU、Top-2 专家路由和专家计算 | 第 3、5、6 步 |
 | `model/transformer.py` | Transformer Block、嵌入、层堆叠和语言模型输出 | 第 3、6 步 |
 | `train.py` | Dense 和 MoE 的训练、验证和保存权重 | 第 4、6 步 |
 | `generate.py` | 用 Dense 或 MoE 模型逐 token 生成文本 | 第 4、6 步 |
@@ -88,7 +88,7 @@ python data.py
 
 ### 5. 手写一个 MoE 层
 
-可直接实例化 `model.ffn.MOEFeedForward(128, 256)` 检查这层。输入 `[2, 8, 128]`，输出形状相同，专家分配总数为 32。前向返回 `(output, expert_counts)`，反向检查路由器和收到 token 的专家是否有梯度。
+可直接实例化 `model.ffn.MOEFeedForward(128, 256)` 检查这层。输入 `[2, 8, 128]`，输出形状相同，专家分配总数为 32。前向返回 `(output, expert_ids, routing_probs)`；后两项分别为 `[2, 8, 2]` 和 `[2, 8, 4]`。反向检查路由器和收到 token 的专家是否有梯度。
 
 `model/ffn.py` 中的 `FeedForward` 实现单个 SwiGLU 前馈层。`MOEFeedForward` 用它构建专家，负责把 token 分发给选中的专家，并将结果加权汇总。 [Megatron Core 的路由与分发设计](https://docs.nvidia.com/megatron/moe)
 
@@ -103,6 +103,8 @@ python data.py
 
 
 用 `--moe` 让最后一个 Transformer Block 的 FFN 使用四专家 Top-2 MoE。训练时根据 `y != -100` 选出真实 token，计算每个专家的分配占比 `f_i` 和 Top-2 前平均路由概率 `p_i`。辅助损失为 `4 * sum(f_i * p_i)`。训练目标使用 `交叉熵 + 0.01 * 辅助损失`，验证只统计交叉熵，方便与 Dense 对照。
+
+开启 MoE 后，`model(x)` 返回 `(logits, expert_ids, routing_probs)`。`train.py` 构造一次 `valid = y.ne(IGNORE_INDEX)`，交叉熵、专家计数和平均路由概率都用它筛选有效位置。验证只计算交叉熵，生成只使用返回的 logits。
 
 ```bash
 python train.py --moe --epochs 1 --moe-aux-weight 0.01

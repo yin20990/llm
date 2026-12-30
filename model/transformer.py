@@ -27,22 +27,13 @@ class TransformerBlock(nn.Module):
         self.ffn = MOEFeedForward(d_model, ffn_dim) if use_moe else FeedForward(d_model, ffn_dim)
 
     def forward(
-        self,
-        x: torch.Tensor,
-        *,
-        token_mask: torch.Tensor | None = None,
-        return_moe_stats: bool = False,
-    ):
+        self, x: torch.Tensor
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         x = x + self.attn(self.attn_norm(x))
         ffn_input = self.ffn_norm(x)
         if isinstance(self.ffn, MOEFeedForward):
-            routed = self.ffn(
-                ffn_input, token_mask=token_mask, return_aux_loss=return_moe_stats
-            )
-            if return_moe_stats:
-                ffn_output, counts, aux_loss = routed
-                return x + ffn_output, counts, aux_loss
-            return x + routed[0]
+            ffn_output, expert_ids, routing_probs = self.ffn(ffn_input)
+            return x + ffn_output, expert_ids, routing_probs
         return x + self.ffn(ffn_input)
 
 
@@ -78,25 +69,17 @@ class LLM_test(nn.Module):
         self.lm_head.weight = self.token_embedding.weight
 
     def forward(
-        self,
-        input_ids: torch.Tensor,
-        *,
-        token_mask: torch.Tensor | None = None,
-        return_moe_stats: bool = False,
-    ):
-        if return_moe_stats and not self.use_moe:
-            raise ValueError("Routing statistics require a MoE model")
-
+        self, input_ids: torch.Tensor
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return logits and, for MoE, Top-K expert IDs and routing probabilities."""
         x = self.token_embedding(input_ids)
         for layer_idx, block in enumerate(self.blocks):
-            if return_moe_stats and layer_idx == len(self.blocks) - 1:
-                x, expert_counts, aux_loss = block(
-                    x, token_mask=token_mask, return_moe_stats=True
-                )
+            if self.use_moe and layer_idx == len(self.blocks) - 1:
+                x, expert_ids, routing_probs = block(x)
             else:
                 x = block(x)
 
         logits = self.lm_head(self.norm(x))
-        if return_moe_stats:
-            return logits, expert_counts, aux_loss
+        if self.use_moe:
+            return logits, expert_ids, routing_probs
         return logits

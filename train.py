@@ -49,13 +49,24 @@ def collate_windows(windows):
     )
 
 
-def token_cross_entropy(logits, y):
+def token_cross_entropy(logits, y, valid=None):
     # The dataset already shifts the targets by one token.
-    return F.cross_entropy(logits.flatten(0, 1), y.flatten(), ignore_index=IGNORE_INDEX)
+    if valid is None:
+        valid = y.ne(IGNORE_INDEX)
+    return F.cross_entropy(logits[valid], y[valid])
 
 
-def next_token_loss(model, x, y):
-    return token_cross_entropy(model(x), y)
+def moe_load_balancing_loss(expert_ids, routing_probs, valid):
+    """Compute the router loss and expert counts over valid target positions."""
+    expert_ids = expert_ids[valid]
+    routing_probs = routing_probs[valid]
+    num_experts = routing_probs.size(-1)
+    counts = torch.bincount(expert_ids.flatten(), minlength=num_experts)
+
+    # Each valid token contributes Top-K assignments and one probability vector.
+    fractions = counts.to(routing_probs.dtype) / max(expert_ids.numel(), 1)
+    mean_probs = routing_probs.sum(dim=0) / max(routing_probs.size(0), 1)
+    return num_experts * (fractions * mean_probs).sum(), counts
 
 
 @torch.inference_mode()
@@ -65,9 +76,12 @@ def validation_loss(model, loader, device):
     total_loss = 0.0
     total_targets = 0
     for x, y in loader:
-        batch_targets = (y != IGNORE_INDEX).sum().item()
-        x, y = x.to(device), y.to(device)
-        total_loss += next_token_loss(model, x, y).item() * batch_targets
+        valid = y.ne(IGNORE_INDEX)
+        batch_targets = valid.sum().item()
+        x, y, valid = x.to(device), y.to(device), valid.to(device)
+        output = model(x)
+        logits = output[0] if model.use_moe else output
+        total_loss += token_cross_entropy(logits, y, valid).item() * batch_targets
         total_targets += batch_targets
     model.train(was_training)
     return total_loss / total_targets
@@ -163,22 +177,24 @@ def main():
         epoch_expert_counts = None
         train_targets = 0
         for x, y in train_loader:
-            batch_targets = (y != IGNORE_INDEX).sum().item()
-            x, y = x.to(device), y.to(device)
+            valid = y.ne(IGNORE_INDEX)
+            batch_targets = valid.sum().item()
+            x, y, valid = x.to(device), y.to(device), valid.to(device)
             step += 1
             optimizer.zero_grad(set_to_none=True)
+            output = model(x)
             if args.moe:
-                logits, counts, aux_loss = model(
-                    x, token_mask=y.ne(IGNORE_INDEX), return_moe_stats=True
-                )
-                lm_loss = token_cross_entropy(logits, y)
+                logits, expert_ids, routing_probs = output
+                lm_loss = token_cross_entropy(logits, y, valid)
+                aux_loss, counts = moe_load_balancing_loss(expert_ids, routing_probs, valid)
                 loss = lm_loss + args.moe_aux_weight * aux_loss
                 total_aux_loss += aux_loss.item() * batch_targets
                 epoch_expert_counts = (
                     counts if epoch_expert_counts is None else epoch_expert_counts + counts
                 )
             else:
-                lm_loss = loss = next_token_loss(model, x, y)
+                logits = output
+                lm_loss = loss = token_cross_entropy(logits, y, valid)
             loss_value = loss.item()
             if not math.isfinite(loss_value):
                 raise RuntimeError(f"non-finite training loss at epoch {epoch}, step {step}")
